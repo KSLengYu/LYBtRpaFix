@@ -1,6 +1,8 @@
-# BtRpaFix
+# LYBtRpaFix
 
 [简体中文](README.zh-CN.md)
+
+Renamed from `BtRpaFix-kext`; the kext is still `BtRpaFix.kext`.
 
 Lilu kernel plugin (`0.2.0`) that fixes Apple Watch BLE Resolvable Private Address (RPA) Filter Accept List mismatches and Broadcom-specific `LE_READY_WAIT_FOR_PHY` stalls in `/usr/sbin/bluetoothd` on non-Apple Bluetooth controllers (such as MediaTek MT7925) on macOS.
 
@@ -36,7 +38,7 @@ Scope with Wi-Fi drivers:
 
 ## Install, verify, and boot-args
 
-1. Download `BtRpaFix.kext` from [Releases](https://github.com/KSLengYu/BtRpaFix-kext/releases), copy it to `EFI/OC/Kexts/`, and enable it under OpenCore `config.plist -> Kernel -> Add`.
+1. Download `BtRpaFix.kext` from [Releases](https://github.com/KSLengYu/LYBtRpaFix/releases), copy it to `EFI/OC/Kexts/`, and enable it under OpenCore `config.plist -> Kernel -> Add`.
 2. Load it after **Lilu.kext** (`>= 1.2.0`).
 
 After rebooting, run:

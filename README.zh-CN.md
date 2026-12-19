@@ -1,6 +1,8 @@
-# BtRpaFix
+# LYBtRpaFix
 
 [English](README.md)
+
+原仓库名 `BtRpaFix-kext`；内核扩展文件名仍为 `BtRpaFix.kext`。
 
 Lilu 内核插件（`0.2.0`），修复非 Apple 原生蓝牙控制器（如 MediaTek MT7925）在 macOS `/usr/sbin/bluetoothd` 上因 BLE 随机隐私地址（RPA）过滤接收表不匹配和 `LE_READY_WAIT_FOR_PHY` 超时导致的 Apple Watch 建连失败。
 
@@ -36,7 +38,7 @@ Apple Watch 会持续轮换 BLE 随机隐私地址（RPA）。`bluetoothd` 默�
 
 ## 安装、验证与启动参数
 
-1. 从 [Releases](https://github.com/KSLengYu/BtRpaFix-kext/releases) 下载 `BtRpaFix.kext`，放入 `EFI/OC/Kexts/` 并在 OpenCore `config.plist -> Kernel -> Add` 启用。
+1. 从 [Releases](https://github.com/KSLengYu/LYBtRpaFix/releases) 下载 `BtRpaFix.kext`，放入 `EFI/OC/Kexts/` 并在 OpenCore `config.plist -> Kernel -> Add` 启用。
 2. 确保排在 **Lilu.kext**（`>= 1.2.0`）之后加载。
 
 重启后检查：

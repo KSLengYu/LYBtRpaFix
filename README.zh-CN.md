@@ -1,0 +1,71 @@
+# BtRpaFix
+
+[English](README.md)
+
+Lilu 内核插件（`0.2.0`），修复非 Apple 原生蓝牙控制器（如 MediaTek MT7925）在 macOS `/usr/sbin/bluetoothd` 上因 BLE 随机隐私地址（RPA）过滤接收表不匹配和 `LE_READY_WAIT_FOR_PHY` 超时导致的 Apple Watch 建连失败。
+
+通过 Lilu hook `_cs_validate_page` 在页校验阶段对 `/usr/sbin/bluetoothd` 做掩码特征扫描与内存补丁，不改系统卷，无需关闭 SIP。
+
+## 工作原理
+
+Apple Watch 会持续轮换 BLE 随机隐私地址（RPA）。`bluetoothd` 默认假设 Broadcom 芯片在硬件层解析 RPA，非原生芯片会卡在以下位置：
+
+| 补丁项 | `bluetoothd` 对应位置 | 作用 |
+| --- | --- | --- |
+| `h1`（`hook1_save_rpa`） | RPA 解析后写回点 | 将对端身份地址与最新实时 RPA 记入 `__DATA` 的 16 槽环表 |
+| `h2`（`hook2_add_fal`） | `LE_Add_Device_To_Filter_Accept_List (0x2011)` | 写过滤接收表前替换为对端最新 `active_rpa` |
+| `h3`（`hook3_rem_fal`） | `LE_Remove_Device_From_Filter_Accept_List (0x2012)` | 删除表项时使用此前实际写入的 `active_rpa` |
+| `h4`（`hook4_clr_fal`） | `LE_Clear_Filter_Accept_List (0x2010)` | 清空过滤表时清除 16 槽活跃标记 |
+| `cave` | `__TEXT` 段尾零洞 | 动态解析 Mach-O `__TEXT` / `__DATA` 尾洞并在运行时重定位 PIC x86_64 跳板 |
+| `phy`（`phy_wait_bypass`） | `LE_READY_WAIT_FOR_PHY` 分支 | 绕过等待 Broadcom 私有 PHY 状态（`0x74` -> `0xeb`），让 `sharingd` 立即收到 BLE 就绪 |
+
+自 **0.2.0** 起采用动态 Mach-O 解析、掩码字节扫描与运行时 RIP 重定位（已在 macOS Tahoe `26.6.2 (25G83)` 和 `26.7.3 (25G342)` 交叉验证）；未命中特征码时跳过，不盲写。
+
+与 Wi-Fi 驱动的分工：
+- 单独安装 `BtRpaFix.kext`：修复 BLE 建连与密钥交换，支持密码应用、`sudo`、系统设置等 Apple Watch 手动双击确认。
+- 搭配支持 AWDL + Ranging 的 Wi-Fi 驱动（如 `WTLWireless.kext`）：同时支持锁屏自动解锁。
+
+## 安全边界与局限
+
+- 鉴权链路不变：仍走苹果 iCloud 配对密钥、加密 BLE 信道与 `AuthToken` 握手；必须本人佩戴并已解锁的 Apple Watch 才能解锁或授权，敏感操作仍需手动双击侧边按钮。
+- 仅驻留内存：不读钥匙串、不记录密码、不落盘、不联网。
+- 锁屏距离判定差异（RSSI 对比硬件 FTM）：真 Mac（Broadcom）使用硬件 802.11mc FTM 飞行时间测距防射频中继；非原生网卡缺少苹果私有 FTM 通道，只能依赖近期 AWDL 空口帧时效（如 5 s 内）加硬件 RSSI 门限（如 `-60 dBm`）。日常场景可过滤远距离设备，但原理上无法防御专业级高功率 RF 中继放大攻击。
+- 在 `WTLWireless.kext` 的 `boot-args` 中可收紧策略：
+  - `mtkrangingrssi=-55` 或 `mtkrangingrssi=-50`：缩小自动解锁距离半径。
+  - `mtkranging=0`：关闭基于 RSSI 的锁屏自动解锁，仅保留手表手动双击确认。
+
+## 安装、验证与启动参数
+
+1. 从 [Releases](https://github.com/KSLengYu/BtRpaFix-kext/releases) 下载 `BtRpaFix.kext`，放入 `EFI/OC/Kexts/` 并在 OpenCore `config.plist -> Kernel -> Add` 启用。
+2. 确保排在 **Lilu.kext**（`>= 1.2.0`）之后加载。
+
+重启后检查：
+
+```bash
+sysctl debug.btrpafix
+```
+
+正常输出（`rt=1 lay=1`，`h1`-`phy` 为 `>=1`；`phy` 在首次手表 BLE 建连缺页加载对应代码页后由 `0` 变为 `>=1`）：
+
+```text
+debug.btrpafix: v=0.2.0 rt=1 lay=1 h1=1 h2=1 h3=1 h4=1 cave=1 phy=1
+```
+
+启动参数：
+- `-btrpafixoff`：禁用全部运行时补丁。
+- `-btrpafixdbg`：开启详细调试日志。
+- `-btrpafixbeta`：标准 Lilu 参数，允许在未列出或 beta macOS 版本上加载。
+
+## 编译
+
+依赖 Xcode 或 Command Line Tools：
+
+```bash
+./build.sh
+```
+
+**build.sh** 先运行 `gen_trampoline.py` 汇编 `trampoline.S` 生成 `trampoline_blob.h`，输出 `out/BtRpaFix.kext`。
+
+## 许可证
+
+全部源码独立编写，不含 GPL 代码，按 [Apache License 2.0](LICENSE) 发布；运行时对接 Apple 内核 KPI 与 [Lilu](https://github.com/acidanthera/Lilu)（BSD-3-Clause）。

@@ -29,6 +29,8 @@ public:
     bool routeMultipleLong(size_t id, RouteRequest *reqs, size_t num,
                            mach_vm_address_t start = 0, size_t size = 0,
                            bool kernelRoute = true, bool force = false);
+    mach_vm_address_t solveSymbol(size_t id, const char *symbol);
+    void clearError();
 };
 
 class LiluAPI {

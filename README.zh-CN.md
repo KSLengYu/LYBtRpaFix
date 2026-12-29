@@ -4,7 +4,7 @@
 
 原仓库名 `BtRpaFix-kext`；内核扩展文件名仍为 `BtRpaFix.kext`。
 
-Lilu 内核插件（`0.2.0`），修复非 Apple 原生蓝牙控制器（如 MediaTek MT7925）在 macOS `/usr/sbin/bluetoothd` 上因 BLE 随机隐私地址（RPA）过滤接收表不匹配和 `LE_READY_WAIT_FOR_PHY` 超时导致的 Apple Watch 建连失败。
+Lilu 内核插件（`0.3.0`），修复非 Apple 原生蓝牙控制器（如 MediaTek MT7925）在 macOS `/usr/sbin/bluetoothd` 上因 BLE 随机隐私地址（RPA）过滤接收表不匹配和 `LE_READY_WAIT_FOR_PHY` 超时导致的 Apple Watch 建连失败。
 
 通过 Lilu hook `_cs_validate_page` 在页校验阶段对 `/usr/sbin/bluetoothd` 做掩码特征扫描与内存补丁，不改系统卷，无需关闭 SIP。
 
@@ -18,10 +18,21 @@ Apple Watch 会持续轮换 BLE 随机隐私地址（RPA）。`bluetoothd` 默�
 | `h2`（`hook2_add_fal`） | `LE_Add_Device_To_Filter_Accept_List (0x2011)` | 写过滤接收表前替换为对端最新 `active_rpa` |
 | `h3`（`hook3_rem_fal`） | `LE_Remove_Device_From_Filter_Accept_List (0x2012)` | 删除表项时使用此前实际写入的 `active_rpa` |
 | `h4`（`hook4_clr_fal`） | `LE_Clear_Filter_Accept_List (0x2010)` | 清空过滤表时清除 16 槽活跃标记 |
-| `cave` | `__TEXT` 段尾零洞 | 动态解析 Mach-O `__TEXT` / `__DATA` 尾洞并在运行时重定位 PIC x86_64 跳板 |
+| `cave` | `__TEXT` 头部零洞（回退尾洞） | 动态解析 Mach-O `__TEXT` / `__DATA` 空洞并在运行时重定位 PIC x86_64 跳板，优先使用 `__TEXT` 头部零洞（切片 `0x26d0` / VA `0x1000026d0` / 含 `+0x4000` fat 偏移的文件偏移 `0x66d0`）以避开 `__TEXT`/`__DATA_CONST` 共享的 16 KB APFS 边界（Tahoe `25G83`/`25G342` 为 `cluster 681`） |
 | `phy`（`phy_wait_bypass`） | `LE_READY_WAIT_FOR_PHY` 分支 | 绕过等待 Broadcom 私有 PHY 状态（`0x74` -> `0xeb`），让 `sharingd` 立即收到 BLE 就绪 |
 
 自 **0.2.0** 起采用动态 Mach-O 解析、掩码字节扫描与运行时 RIP 重定位（已在 macOS Tahoe `26.6.2 (25G83)` 和 `26.7.3 (25G342)` 交叉验证）；未命中特征码时跳过，不盲写。
+
+### APFS SSV PageGuard（0.3.0）
+
+在已封印的 APFS 系统卷（`UF_COMPRESSED`）上，`decmpfs_pagein_compressed` 按 16 KB（4 页）cluster 校验 SHA-256。Lilu 插件在 `_cs_validate_page` 原地改写页面后，同一 16 KB cluster 里若有另一页被回收或冷缺页再读入，APFS 会报 `apfs_announce_hash_mismatch` / `error 94 (EBADMSG)`，以 `SIGBUS` 杀掉 `bluetoothd`。
+
+**0.3.0** 在内核侧处理这一冲突，无需关闭 SSV，也不在用户态 `mlock` 驻留内存：
+- 在 `_cs_validate_page` 调用前后分别对 `/usr/sbin/bluetoothd` 当前 4 KB 页计算 FNV-1a 哈希，自动追踪 `BtRpaFix` 及更早加载的蓝牙 Lilu 插件（`BlueToolFixup`、`LegionBtFix`、`BtLeDlFix`）修改过的页面。
+- hook `_vnode_pagein`（`upl == NULL` 路径），在 APFS 读取前用 `ubc_msync(..., UBC_INVALIDATE)` 驱逐同 16 KB cluster 内被追踪的邻居页，让 APFS 从磁盘读入干净整块并通过校验，随后由 `_cs_validate_page` 自动重打补丁。
+- 若加载顺序不同仍偶发 `EBADMSG (94)`，兜底驱逐对应 16 KB cluster 并重试一次。
+
+已在 macOS `26.7.3 (25G342)`（`BlueToolFixup` + `LegionBtFix` + `BtLeDlFix` + `BtRpaFix`）测试：`trk=13`，针对补丁块的 7 次单页 `msync(MS_INVALIDATE)` + `mmap` 缺页（`cl 1`、`cl 137`、`cl 142`、`cl 59`、`cl 223` 各 1 次，加上 `cl 127` 槽位 0 与槽位 3 共 2 次）全部返回 `0`，`ev=7`、`rt94=0`、`err=0`（已无补丁的 `cl 681` 亦返回 `0`、`ev +0`），`bluetoothd` 保持 PID `167`，`dmesg` 无 `error 94`。
 
 与 Wi-Fi 驱动的分工：
 - 单独安装 `BtRpaFix.kext`：修复 BLE 建连与密钥交换，支持密码应用、`sudo`、系统设置等 Apple Watch 手动双击确认。
@@ -32,6 +43,7 @@ Apple Watch 会持续轮换 BLE 随机隐私地址（RPA）。`bluetoothd` 默�
 - 鉴权链路不变：仍走苹果 iCloud 配对密钥、加密 BLE 信道与 `AuthToken` 握手；必须本人佩戴并已解锁的 Apple Watch 才能解锁或授权，敏感操作仍需手动双击侧边按钮。
 - 仅驻留内存：不读钥匙串、不记录密码、不落盘、不联网。
 - 锁屏距离判定差异（RSSI 对比硬件 FTM）：真 Mac（Broadcom）使用硬件 802.11mc FTM 飞行时间测距防射频中继；非原生网卡缺少苹果私有 FTM 通道，只能依赖近期 AWDL 空口帧时效（如 5 s 内）加硬件 RSSI 门限（如 `-60 dBm`）。日常场景可过滤远距离设备，但原理上无法防御专业级高功率 RF 中继放大攻击。
+- `PageGuard` 仅覆盖 `/usr/sbin/bluetoothd`，不处理 `dyld_shared_cache` 等其他 `_cs_validate_page` 目标；若找不到 `_vnode_pagein`、`_ubc_msync` 或 `_vnode_vid`，会自动停用保护并保留 RPA/PHY 补丁。
 - 在 `WTLWireless.kext` 的 `boot-args` 中可收紧策略：
   - `mtkrangingrssi=-55` 或 `mtkrangingrssi=-50`：缩小自动解锁距离半径。
   - `mtkranging=0`：关闭基于 RSSI 的锁屏自动解锁，仅保留手表手动双击确认。
@@ -39,7 +51,7 @@ Apple Watch 会持续轮换 BLE 随机隐私地址（RPA）。`bluetoothd` 默�
 ## 安装、验证与启动参数
 
 1. 从 [Releases](https://github.com/KSLengYu/LYBtRpaFix/releases) 下载 `BtRpaFix.kext`，放入 `EFI/OC/Kexts/` 并在 OpenCore `config.plist -> Kernel -> Add` 启用。
-2. 确保排在 **Lilu.kext**（`>= 1.2.0`）之后加载。
+2. 确保排在 **Lilu.kext**（`>= 1.2.0`）以及 `BlueToolFixup`、`LegionBtFix`、`BtLeDlFix` 之后加载，以便 `PageGuard` 前置哈希覆盖全部蓝牙插件。
 
 重启后检查：
 
@@ -47,14 +59,17 @@ Apple Watch 会持续轮换 BLE 随机隐私地址（RPA）。`bluetoothd` 默�
 sysctl debug.btrpafix
 ```
 
-正常输出（`rt=1 lay=1`，`h1`-`phy` 为 `>=1`；`phy` 在首次手表 BLE 建连缺页加载对应代码页后由 `0` 变为 `>=1`）：
+正常输出（`rt=1 lay=1`，`h1`-`phy` 为 `>=1`，`pg=1`，`err=0`；`phy` 在首次手表 BLE 建连缺页加载对应代码页后由 `0` 变为 `>=1`）：
 
 ```text
-debug.btrpafix: v=0.2.0 rt=1 lay=1 h1=1 h2=1 h3=1 h4=1 cave=1 phy=1
+debug.btrpafix: v=0.3.0 rt=1 lay=1 h1=1 h2=1 h3=1 h4=1 cave=1 phy=1 loc=hdr pg=1 trk=13 ev=0 rt94=0 err=0
 ```
+
+`0.3.0` 新增字段：`loc`（cave 位置：`hdr` / `tail` / `none`）、`pg`（`PageGuard` 是否启用）、`trk`（已追踪的被改页数）、`ev`（前置驱逐次数）、`rt94`（兜底 `EBADMSG` 重试次数）、`err`（`ubc_msync` 错误数）。
 
 启动参数：
 - `-btrpafixoff`：禁用全部运行时补丁。
+- `-btrpafixnoguard`：关闭 `_vnode_pagein` APFS `PageGuard`，保留 RPA/PHY 补丁。
 - `-btrpafixdbg`：开启详细调试日志。
 - `-btrpafixbeta`：标准 Lilu 参数，允许在未列出或 beta macOS 版本上加载。
 
@@ -67,6 +82,11 @@ debug.btrpafix: v=0.2.0 rt=1 lay=1 h1=1 h2=1 h3=1 h4=1 cave=1 phy=1
 ```
 
 **build.sh** 先运行 `gen_trampoline.py` 汇编 `trampoline.S` 生成 `trampoline_blob.h`，输出 `out/BtRpaFix.kext`。
+
+## 参考
+
+- [acidanthera/BrcmPatchRAM PR 44](https://github.com/acidanthera/BrcmPatchRAM/pull/44)
+- [watchthelight-labs/WTLWireless issue 42](https://github.com/watchthelight-labs/WTLWireless/issues/42)
 
 ## 许可证
 

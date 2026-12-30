@@ -32,7 +32,10 @@ constexpr uint32_t kMaxPatchLen = 16;
 constexpr uint32_t kDataReserveBytes = 0x190;    // 384B table + 4B cursor + 12B align/pad
 constexpr int kUbcInvalidate = 0x04;
 constexpr int kErrBadMsg = 94;
-constexpr size_t kMaxInFlightThreads = 8;
+constexpr size_t kMaxInFlightThreads = 32;
+constexpr size_t kMaxDeferredPages = 8;
+constexpr uint64_t kMaxPageinRetryBytes = 1024ULL * 1024ULL;
+constexpr size_t kModuleVersionNum = 30; // Lilu parseModuleVersion("0.3.0")
 
 const char kTargetPath[] = "/usr/sbin/bluetoothd";
 
@@ -123,6 +126,7 @@ UbcMsyncFn gUbcMsyncFn = nullptr;
 VnodeVidFn gVnodeVidFn = nullptr;
 CurrentThreadFn gCurrentThreadFn = nullptr;
 IOSimpleLock *gPgLock = nullptr;
+IOSimpleLock *gLayoutLock = nullptr;
 
 volatile uint32_t gRoutedOk = 0;
 volatile uint32_t gHitsH1 = 0;
@@ -145,14 +149,20 @@ bool gPageGuardActive = false;
 bool gDebugEnabled = false;
 bool gStartedOk = false;
 
+bool gPgOverflowLogged = false;
+bool gInFlightFullLogged = false;
+bool gCaveRejectedLogged = false;
+
 PageGuard::FilePages gBtPages;
 void *gInFlightThreads[kMaxInFlightThreads] = {};
 
 // Runtime-discovered Mach-O layout & relocated cave/site state
 vnode *gBluetoothdVnode = nullptr;
-bool gLayoutSpin = false;
+uint32_t gBluetoothdVid = 0;
+uint32_t gLayoutGen = 0;
 bool gLayoutReady = false;
 bool gCaveInHeader = false;
+uint32_t gCaveState = 0; // 0=unverified, 1=installed/ok, 2=rejected (non-zero collision)
 uint64_t gHeaderPageOff = 0;
 uint64_t gTextVmAddr = 0;
 uint64_t gTextCodeStart = 0;
@@ -162,25 +172,69 @@ uint64_t gCavePageRelOff = 0;
 uint32_t gCaveInPage = 0;
 uint8_t gCaveBlob[sizeof(kCaveTemplate)] = {};
 
+uint64_t gDeferredPages[kMaxDeferredPages] = {};
+uint32_t gDeferredCount = 0;
+uint32_t gDeferredGen = 0;
+
 uint32_t gSiteState[5] = {};
 uint64_t gSiteRelOff[5] = { UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX };
 uint8_t gSiteOrig[5][kMaxPatchLen] = {};
 uint8_t gSitePatch[5][kMaxPatchLen] = {};
 
-char gSysctlBuf[192] = "v=0.3.0 rt=0 lay=0 h1=0 h2=0 h3=0 h4=0 cave=0 phy=0 loc=none pg=0 trk=0 ev=0 rt94=0 err=0";
+#define btrpa_dbg_log(fmt, ...) do { \
+    if (__atomic_load_n(&gDebugEnabled, __ATOMIC_ACQUIRE)) { \
+        lilu_os_log(fmt, ##__VA_ARGS__); \
+    } \
+} while (0)
+
+struct LayoutSnapshot {
+    bool ready = false;
+    bool inHeader = false;
+    uint32_t gen = 0;
+    vnode *vp = nullptr;
+    uint32_t vid = 0;
+    uint64_t headerPageOff = 0;
+    uint64_t textVmAddr = 0;
+    uint64_t textCodeStart = 0;
+    uint64_t textCodeEnd = 0;
+    uint64_t caveVA = 0;
+    uint64_t cavePageRelOff = 0;
+    uint32_t caveInPage = 0;
+};
+
+struct LayoutLogInfo {
+    bool ok = false;
+    bool inHeader = false;
+    uint64_t hdr = 0;
+    uint64_t cave = 0;
+    uint64_t table = 0;
+};
 
 int sysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
+    (void)arg1;
+    (void)arg2;
     char buf[192];
     uint32_t rt = __atomic_load_n(&gRoutedOk, __ATOMIC_ACQUIRE);
-    uint32_t lay = __atomic_load_n(&gLayoutReady, __ATOMIC_ACQUIRE) ? 1U : 0U;
+    uint32_t lay = 0;
+    bool inHdr = false;
+    IOSimpleLock *layLock = __atomic_load_n(&gLayoutLock, __ATOMIC_ACQUIRE);
+    if (layLock) {
+        IOSimpleLockLock(layLock);
+        lay = gLayoutReady ? 1U : 0U;
+        inHdr = gCaveInHeader;
+        IOSimpleLockUnlock(layLock);
+    }
     uint32_t pg = __atomic_load_n(&gPageGuardActive, __ATOMIC_ACQUIRE) ? 1U : 0U;
     uint32_t trk = 0;
-    if (gPgLock) {
-        IOSimpleLockLock(gPgLock);
-        trk = gBtPages.count;
-        IOSimpleLockUnlock(gPgLock);
+    if (pg) {
+        IOSimpleLock *pgLock = __atomic_load_n(&gPgLock, __ATOMIC_ACQUIRE);
+        if (pgLock) {
+            IOSimpleLockLock(pgLock);
+            trk = gBtPages.count;
+            IOSimpleLockUnlock(pgLock);
+        }
     }
-    const char *loc = !lay ? "none" : (gCaveInHeader ? "hdr" : "tail");
+    const char *loc = !lay ? "none" : (inHdr ? "hdr" : "tail");
     snprintf(buf, sizeof(buf),
              "v=0.3.0 rt=%u lay=%u h1=%u h2=%u h3=%u h4=%u cave=%u phy=%u loc=%s pg=%u trk=%u ev=%u rt94=%u err=%u",
              rt, lay, gHitsH1, gHitsH2, gHitsH3, gHitsH4, gHitsCave, gHitsPhyWait, loc, pg, trk,
@@ -191,7 +245,7 @@ int sysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_r
 }
 
 SYSCTL_PROC(_debug, OID_AUTO, btrpafix, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_NOAUTO,
-            gSysctlBuf, sizeof(gSysctlBuf), sysctlHandler, "A", "BtRpaFix status");
+            nullptr, 0, sysctlHandler, "A", "BtRpaFix status");
 
 inline uint32_t readU32LE(const uint8_t *p) {
     return static_cast<uint32_t>(p[0]) |
@@ -230,12 +284,31 @@ bool isBluetoothd(vnode *vp) {
     return strcmp(path, kTargetPath) == 0;
 }
 
+LayoutSnapshot snapshotLayoutLocked() {
+    LayoutSnapshot s;
+    s.ready = gLayoutReady;
+    s.inHeader = gCaveInHeader;
+    s.gen = gLayoutGen;
+    s.vp = gBluetoothdVnode;
+    s.vid = gBluetoothdVid;
+    s.headerPageOff = gHeaderPageOff;
+    s.textVmAddr = gTextVmAddr;
+    s.textCodeStart = gTextCodeStart;
+    s.textCodeEnd = gTextCodeEnd;
+    s.caveVA = gCaveVA;
+    s.cavePageRelOff = gCavePageRelOff;
+    s.caveInPage = gCaveInPage;
+    return s;
+}
+
 void acquireLayoutLock() {
-    while (__atomic_test_and_set(&gLayoutSpin, __ATOMIC_ACQUIRE)) {}
+    IOSimpleLock *lock = __atomic_load_n(&gLayoutLock, __ATOMIC_ACQUIRE);
+    if (lock) IOSimpleLockLock(lock);
 }
 
 void releaseLayoutLock() {
-    __atomic_clear(&gLayoutSpin, __ATOMIC_RELEASE);
+    IOSimpleLock *lock = __atomic_load_n(&gLayoutLock, __ATOMIC_ACQUIRE);
+    if (lock) IOSimpleLockUnlock(lock);
 }
 
 uint64_t hashPage4K(const uint8_t *page) {
@@ -249,22 +322,35 @@ uint64_t hashPage4K(const uint8_t *page) {
     return h;
 }
 
-bool pageGuardEnterInFlightLocked(void *tid) {
+enum class InFlightResult { Entered, Reentrant, Full };
+
+InFlightResult pageGuardEnterInFlightLocked(void *tid, bool *shouldLogFull) {
+    if (shouldLogFull) *shouldLogFull = false;
     if (!tid) {
-        if (gInFlightThreads[0] != nullptr) return false;
+        if (gInFlightThreads[0] != nullptr) {
+            if (!gInFlightFullLogged) {
+                gInFlightFullLogged = true;
+                if (shouldLogFull) *shouldLogFull = true;
+            }
+            return InFlightResult::Full;
+        }
         gInFlightThreads[0] = reinterpret_cast<void *>(1);
-        return true;
+        return InFlightResult::Entered;
     }
     for (size_t i = 0; i < kMaxInFlightThreads; i++) {
-        if (gInFlightThreads[i] == tid) return false;
+        if (gInFlightThreads[i] == tid) return InFlightResult::Reentrant;
     }
     for (size_t i = 0; i < kMaxInFlightThreads; i++) {
         if (gInFlightThreads[i] == nullptr) {
             gInFlightThreads[i] = tid;
-            return true;
+            return InFlightResult::Entered;
         }
     }
-    return false;
+    if (!gInFlightFullLogged) {
+        gInFlightFullLogged = true;
+        if (shouldLogFull) *shouldLogFull = true;
+    }
+    return InFlightResult::Full;
 }
 
 void pageGuardLeaveInFlightLocked(void *tid) {
@@ -278,13 +364,105 @@ void pageGuardLeaveInFlightLocked(void *tid) {
 }
 
 void pageGuardRecord(vnode *vp, uint64_t pageOffset) {
-    if (!__atomic_load_n(&gPageGuardActive, __ATOMIC_ACQUIRE) || !gVnodeVidFn || !gPgLock || !vp) {
+    if (!__atomic_load_n(&gPageGuardActive, __ATOMIC_ACQUIRE) || !gVnodeVidFn || !vp) {
         return;
     }
+    IOSimpleLock *pgLock = __atomic_load_n(&gPgLock, __ATOMIC_ACQUIRE);
+    if (!pgLock) return;
     const uint32_t vid = gVnodeVidFn(vp);
-    IOSimpleLockLock(gPgLock);
-    gBtPages.record(vp, vid, pageOffset);
-    IOSimpleLockUnlock(gPgLock);
+    bool ok = false;
+    bool logOverflow = false;
+    IOSimpleLockLock(pgLock);
+    ok = gBtPages.record(vp, vid, pageOffset);
+    if (!ok && !gPgOverflowLogged) {
+        gPgOverflowLogged = true;
+        logOverflow = true;
+    }
+    IOSimpleLockUnlock(pgLock);
+    if (!ok) {
+        __atomic_fetch_add(&gPgErrors, 1U, __ATOMIC_RELAXED);
+        if (logOverflow) {
+            lilu_os_log("BtRpaFix: PageGuard tracked page table full (limit=%zu)\n",
+                        PageGuard::kMaxTrackedPages);
+        }
+    } else {
+        btrpa_dbg_log("BtRpaFix: PageGuard tracked page 0x%llx\n", pageOffset);
+    }
+}
+
+void recordDeferredSitePageLocked(uint32_t gen, uint64_t pageOff) {
+    if (gDeferredGen != gen) {
+        gDeferredCount = 0;
+        gDeferredGen = gen;
+    }
+    for (uint32_t i = 0; i < gDeferredCount; i++) {
+        if (gDeferredPages[i] == pageOff) return;
+    }
+    if (gDeferredCount < kMaxDeferredPages) {
+        gDeferredPages[gDeferredCount++] = pageOff;
+    }
+}
+
+void drainDeferredSitePages(vnode *vp, void *tid, IOSimpleLock *pgLock) {
+    uint64_t pending[kMaxDeferredPages] = {};
+    uint32_t pendingCount = 0;
+    uint32_t pendingGen = 0;
+
+    acquireLayoutLock();
+    if (gCaveState == 1U && gBluetoothdVnode == vp && gDeferredCount > 0 &&
+        gDeferredGen == gLayoutGen) {
+        pendingCount = gDeferredCount;
+        pendingGen = gDeferredGen;
+        for (uint32_t i = 0; i < pendingCount; i++) {
+            pending[i] = gDeferredPages[i];
+        }
+        gDeferredCount = 0;
+    }
+    releaseLayoutLock();
+
+    if (pendingCount == 0) return;
+
+    bool logFull = false;
+    IOSimpleLockLock(pgLock);
+    InFlightResult inf = pageGuardEnterInFlightLocked(tid, &logFull);
+    IOSimpleLockUnlock(pgLock);
+    if (inf != InFlightResult::Entered) {
+        if (inf == InFlightResult::Full) {
+            __atomic_fetch_add(&gPgErrors, 1U, __ATOMIC_RELAXED);
+            if (logFull) {
+                lilu_os_log("BtRpaFix: PageGuard in-flight table full (limit=%zu)\n",
+                            kMaxInFlightThreads);
+            }
+        }
+        acquireLayoutLock();
+        if (gCaveState == 1U && gBluetoothdVnode == vp && gLayoutGen == pendingGen) {
+            for (uint32_t i = 0; i < pendingCount; i++) {
+                recordDeferredSitePageLocked(pendingGen, pending[i]);
+            }
+        }
+        releaseLayoutLock();
+        return;
+    }
+
+    for (uint32_t i = 0; i < pendingCount; i++) {
+        const uint64_t beg = pending[i];
+        if (beg > static_cast<uint64_t>(INT64_MAX) - kPageSize) {
+            __atomic_fetch_add(&gPgErrors, 1U, __ATOMIC_RELAXED);
+            continue;
+        }
+        const int status = gUbcMsyncFn(vp, static_cast<off_t>(beg),
+                                       static_cast<off_t>(beg + kPageSize),
+                                       nullptr, kUbcInvalidate);
+        if (status != 0) {
+            __atomic_fetch_add(&gPgErrors, 1U, __ATOMIC_RELAXED);
+        } else {
+            btrpa_dbg_log("BtRpaFix: invalidated deferred hook page 0x%llx\n", beg);
+        }
+    }
+
+    IOSimpleLockLock(pgLock);
+    pageGuardLeaveInFlightLocked(tid);
+    IOSimpleLockUnlock(pgLock);
 }
 
 int patchedVnodePagein(vnode *vp, void *upl, uint32_t uplOffset,
@@ -295,34 +473,53 @@ int patchedVnodePagein(vnode *vp, void *upl, uint32_t uplOffset,
         return orig(vp, upl, uplOffset, fOffset, size, flags, errorp);
     }
 
-    void *tid = gCurrentThreadFn ? gCurrentThreadFn() : nullptr;
+    IOSimpleLock *pgLock = __atomic_load_n(&gPgLock, __ATOMIC_ACQUIRE);
+    if (!pgLock) {
+        return orig(vp, upl, uplOffset, fOffset, size, flags, errorp);
+    }
+
     const uint32_t vid = gVnodeVidFn(vp);
+    if (vid != __atomic_load_n(&gBluetoothdVid, __ATOMIC_ACQUIRE)) {
+        return orig(vp, upl, uplOffset, fOffset, size, flags, errorp);
+    }
+
+    void *tid = gCurrentThreadFn ? gCurrentThreadFn() : nullptr;
     uint64_t pages[PageGuard::kMaxTrackedPages];
     uint32_t count = 0;
-    bool entered = false;
+    InFlightResult inf = InFlightResult::Reentrant;
+    bool logFull = false;
 
-    IOSimpleLockLock(gPgLock);
+    IOSimpleLockLock(pgLock);
     count = gBtPages.neighbours(vp, vid, fOffset, static_cast<uint64_t>(size),
                                 static_cast<uint64_t>(uplOffset), pages);
     if (count > 0) {
-        entered = pageGuardEnterInFlightLocked(tid);
+        inf = pageGuardEnterInFlightLocked(tid, &logFull);
     }
-    IOSimpleLockUnlock(gPgLock);
+    IOSimpleLockUnlock(pgLock);
 
-    if (count > 0 && entered) {
+    if (count > 0 && inf == InFlightResult::Full) {
+        __atomic_fetch_add(&gPgErrors, 1U, __ATOMIC_RELAXED);
+        if (logFull) {
+            lilu_os_log("BtRpaFix: PageGuard in-flight table full (limit=%zu)\n",
+                        kMaxInFlightThreads);
+        }
+    }
+
+    if (count > 0 && inf == InFlightResult::Entered) {
         for (uint32_t i = 0; i < count; i++) {
             const off_t beg = static_cast<off_t>(pages[i]);
             const int status = gUbcMsyncFn(vp, beg, beg + static_cast<off_t>(kPageSize),
                                            nullptr, kUbcInvalidate);
             if (status == 0) {
                 __atomic_fetch_add(&gPgEvicts, 1U, __ATOMIC_RELAXED);
+                btrpa_dbg_log("BtRpaFix: PageGuard evicted neighbour 0x%llx\n", pages[i]);
             } else {
                 __atomic_fetch_add(&gPgErrors, 1U, __ATOMIC_RELAXED);
             }
         }
-        IOSimpleLockLock(gPgLock);
+        IOSimpleLockLock(pgLock);
         pageGuardLeaveInFlightLocked(tid);
-        IOSimpleLockUnlock(gPgLock);
+        IOSimpleLockUnlock(pgLock);
     }
 
     int localErr = 0;
@@ -330,34 +527,74 @@ int patchedVnodePagein(vnode *vp, void *upl, uint32_t uplOffset,
 
     if (localErr == kErrBadMsg && size > 0 &&
         fOffset <= UINT64_MAX - static_cast<uint64_t>(size - 1U)) {
-        bool retryEntered = false;
-        IOSimpleLockLock(gPgLock);
-        retryEntered = pageGuardEnterInFlightLocked(tid);
-        IOSimpleLockUnlock(gPgLock);
+        bool logRetryFull = false;
+        IOSimpleLockLock(pgLock);
+        InFlightResult retryInf = pageGuardEnterInFlightLocked(tid, &logRetryFull);
+        IOSimpleLockUnlock(pgLock);
 
-        if (retryEntered) {
-            const uint64_t blkMask = PageGuard::kVerifyBlockSize - 1ULL;
-            const uint64_t blkStart = fOffset & ~blkMask;
-            uint64_t blkEnd = ((fOffset + static_cast<uint64_t>(size - 1U)) & ~blkMask) +
-                              PageGuard::kVerifyBlockSize;
-            if (blkEnd > blkStart + 65536ULL) {
-                blkEnd = blkStart + 65536ULL;
+        if (retryInf == InFlightResult::Full) {
+            __atomic_fetch_add(&gPgErrors, 1U, __ATOMIC_RELAXED);
+            if (logRetryFull) {
+                lilu_os_log("BtRpaFix: PageGuard in-flight table full (limit=%zu)\n",
+                            kMaxInFlightThreads);
             }
-            const int status = gUbcMsyncFn(vp, static_cast<off_t>(blkStart),
-                                           static_cast<off_t>(blkEnd),
-                                           nullptr, kUbcInvalidate);
-            if (status != 0) {
+        } else if (retryInf == InFlightResult::Entered) {
+            const uint64_t blkMask = PageGuard::kVerifyBlockSize - 1ULL;
+            const uint64_t maxOff = static_cast<uint64_t>(INT64_MAX);
+            uint64_t blkStart = 0;
+            uint64_t blkEnd = 0;
+            bool validRange = false;
+
+            if (uplOffset < size && fOffset <= maxOff - uplOffset) {
+                const uint64_t faultOff = fOffset + uplOffset;
+                blkStart = faultOff & ~blkMask;
+                if (blkStart <= maxOff - PageGuard::kVerifyBlockSize) {
+                    blkEnd = blkStart + PageGuard::kVerifyBlockSize;
+                    validRange = (blkEnd > blkStart && blkEnd <= maxOff);
+                }
+            } else if (fOffset <= maxOff) {
+                blkStart = fOffset & ~blkMask;
+                const uint64_t reqEnd = fOffset + static_cast<uint64_t>(size - 1U);
+                const uint64_t alignedLast = reqEnd & ~blkMask;
+                if (alignedLast <= maxOff - PageGuard::kVerifyBlockSize) {
+                    blkEnd = alignedLast + PageGuard::kVerifyBlockSize;
+                    if (blkEnd > blkStart + kMaxPageinRetryBytes) {
+                        blkEnd = blkStart + kMaxPageinRetryBytes;
+                    }
+                    validRange = (blkEnd > blkStart && blkEnd <= maxOff);
+                }
+            }
+
+            if (validRange) {
+                uint64_t cur = blkStart;
+                while (cur < blkEnd) {
+                    uint64_t chunkEnd = cur + 65536ULL;
+                    if (chunkEnd > blkEnd || chunkEnd < cur) chunkEnd = blkEnd;
+                    const int status = gUbcMsyncFn(vp, static_cast<off_t>(cur),
+                                                   static_cast<off_t>(chunkEnd),
+                                                   nullptr, kUbcInvalidate);
+                    if (status != 0) {
+                        __atomic_fetch_add(&gPgErrors, 1U, __ATOMIC_RELAXED);
+                    }
+                    cur = chunkEnd;
+                }
+            } else {
                 __atomic_fetch_add(&gPgErrors, 1U, __ATOMIC_RELAXED);
             }
-            IOSimpleLockLock(gPgLock);
-            pageGuardLeaveInFlightLocked(tid);
-            IOSimpleLockUnlock(gPgLock);
 
-            __atomic_fetch_add(&gPgRetries94, 1U, __ATOMIC_RELAXED);
-            localErr = 0;
-            ret = orig(vp, upl, uplOffset, fOffset, size, flags, &localErr);
+            IOSimpleLockLock(pgLock);
+            pageGuardLeaveInFlightLocked(tid);
+            IOSimpleLockUnlock(pgLock);
+
+            if (validRange) {
+                __atomic_fetch_add(&gPgRetries94, 1U, __ATOMIC_RELAXED);
+                localErr = 0;
+                ret = orig(vp, upl, uplOffset, fOffset, size, flags, &localErr);
+            }
         }
     }
+
+    drainDeferredSitePages(vp, tid, pgLock);
 
     if (errorp) {
         *errorp = localErr;
@@ -366,8 +603,13 @@ int patchedVnodePagein(vnode *vp, void *upl, uint32_t uplOffset,
 }
 
 void resetDiscoveryStateLocked() {
-    __atomic_store_n(&gLayoutReady, false, __ATOMIC_RELEASE);
+    gLayoutGen++;
+    gLayoutReady = false;
     gCaveInHeader = false;
+    gCaveState = 0;
+    gCaveRejectedLogged = false;
+    gDeferredCount = 0;
+    gDeferredGen = gLayoutGen;
     gHeaderPageOff = 0;
     gTextVmAddr = 0;
     gTextCodeStart = 0;
@@ -376,12 +618,12 @@ void resetDiscoveryStateLocked() {
     gCavePageRelOff = 0;
     gCaveInPage = 0;
     for (size_t i = 0; i < 5; i++) {
-        __atomic_store_n(&gSiteState[i], 0U, __ATOMIC_RELEASE);
+        gSiteState[i] = 0U;
         gSiteRelOff[i] = UINT64_MAX;
     }
 }
 
-bool parseMachOHeaderAndRelocate(const uint8_t *page, uint64_t pageOffset) {
+bool parseMachOHeaderAndRelocateLocked(const uint8_t *page, uint64_t pageOffset, LayoutLogInfo &logInfo) {
     if (readU32LE(page) != kMhMagic64) return false;
     if (readU32LE(page + 4) != kCpuTypeX86_64) return false;
 
@@ -511,10 +753,18 @@ bool parseMachOHeaderAndRelocate(const uint8_t *page, uint64_t pageOffset) {
     gCaveVA = caveVA;
     gCavePageRelOff = cavePageRelOff;
     gCaveInPage = caveInPage;
-    __atomic_store_n(&gLayoutReady, true, __ATOMIC_RELEASE);
+    gCaveState = 0U;
+    gCaveRejectedLogged = false;
+    gDeferredCount = 0;
+    gLayoutGen++;
+    gDeferredGen = gLayoutGen;
+    gLayoutReady = true;
 
-    lilu_os_log("BtRpaFix: layout hdr=0x%llx cave=0x%llx (%s) data=0x%llx\n",
-                pageOffset, caveVA, inHeader ? "hdr" : "tail", tableVA);
+    logInfo.ok = true;
+    logInfo.inHeader = inHeader;
+    logInfo.hdr = pageOffset;
+    logInfo.cave = caveVA;
+    logInfo.table = tableVA;
     return true;
 }
 
@@ -536,54 +786,86 @@ int findMaskedPattern(const uint8_t *page, const uint8_t *sig, const uint8_t *ma
     return -1;
 }
 
-bool installOrRefreshSite(uint8_t *page, uint64_t relOff, size_t idx) {
+bool installOrRefreshSite(uint8_t *page, uint64_t relOff, size_t idx, const LayoutSnapshot &lay) {
     const SiteSpec &spec = kSites[idx];
-    uint32_t st = __atomic_load_n(&gSiteState[idx], __ATOMIC_ACQUIRE);
+    const bool pgActive = __atomic_load_n(&gPageGuardActive, __ATOMIC_ACQUIRE);
 
-    if (st == 2) {
-        uint64_t siteRelOff = gSiteRelOff[idx];
-        if ((siteRelOff & ~0xfffULL) != relOff) return false;
-        uint32_t inPage = static_cast<uint32_t>(siteRelOff & 0xfffULL);
-        uint8_t *slot = page + inPage;
-        if (memcmp(slot, gSitePatch[idx], spec.patchLen) == 0) return true;
-        if (memcmp(slot, gSiteOrig[idx], spec.patchLen) != 0) return false;
-        memmove(slot, gSitePatch[idx], spec.patchLen);
-        OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(kSiteCounters[idx]));
-        return true;
+    bool needFirstLog = false;
+    bool patched = false;
+
+    acquireLayoutLock();
+    if (!gLayoutReady || gLayoutGen != lay.gen) {
+        releaseLayoutLock();
+        return false;
     }
 
-    if (st != 0) return false;
+    if (!spec.isPhyBytePatch) {
+        if (gCaveState == 2U) {
+            releaseLayoutLock();
+            return false;
+        }
+        if (gCaveState == 0U && pgActive) {
+            recordDeferredSitePageLocked(lay.gen, lay.headerPageOff + relOff);
+            releaseLayoutLock();
+            btrpa_dbg_log("BtRpaFix: deferred %s @ 0x%llx until cave validated\n",
+                          spec.label, relOff);
+            return false;
+        }
+    }
+
+    uint32_t st = gSiteState[idx];
+    if (st == 2U) {
+        uint64_t siteRelOff = gSiteRelOff[idx];
+        if ((siteRelOff & ~0xfffULL) == relOff) {
+            uint32_t inPage = static_cast<uint32_t>(siteRelOff & 0xfffULL);
+            uint8_t *slot = page + inPage;
+            if (memcmp(slot, gSitePatch[idx], spec.patchLen) == 0) {
+                patched = true;
+            } else if (memcmp(slot, gSiteOrig[idx], spec.patchLen) == 0) {
+                memmove(slot, gSitePatch[idx], spec.patchLen);
+                OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(kSiteCounters[idx]));
+                patched = true;
+            }
+        }
+        releaseLayoutLock();
+        return patched;
+    }
+
+    if (st != 0U) {
+        releaseLayoutLock();
+        return false;
+    }
 
     int match = findMaskedPattern(page, spec.sig, spec.mask, spec.sigLen);
-    if (match < 0) return false;
+    if (match < 0) {
+        releaseLayoutLock();
+        return false;
+    }
 
     uint32_t inPage = static_cast<uint32_t>(match) + spec.patchDelta;
-    if (inPage + spec.patchLen > kPageSize) return false;
-
-    uint32_t expected = 0;
-    if (!__atomic_compare_exchange_n(&gSiteState[idx], &expected, 1U, false,
-                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    if (inPage + spec.patchLen > kPageSize) {
+        releaseLayoutLock();
         return false;
     }
 
     uint8_t *slot = page + inPage;
     if (spec.isPhyBytePatch) {
         if (slot[0] != 0x74) {
-            __atomic_store_n(&gSiteState[idx], 0U, __ATOMIC_RELEASE);
+            releaseLayoutLock();
             return false;
         }
         gSiteOrig[idx][0] = 0x74;
         gSitePatch[idx][0] = 0xeb;
     } else {
         if (spec.patchLen < 5 || spec.patchLen > kMaxPatchLen) {
-            __atomic_store_n(&gSiteState[idx], 0U, __ATOMIC_RELEASE);
+            releaseLayoutLock();
             return false;
         }
-        uint64_t siteVA = gTextVmAddr + relOff + inPage;
-        uint64_t targetVA = gCaveVA + spec.caveEntryOff;
+        uint64_t siteVA = lay.textVmAddr + relOff + inPage;
+        uint64_t targetVA = lay.caveVA + spec.caveEntryOff;
         int64_t rel32_64 = static_cast<int64_t>(targetVA) - static_cast<int64_t>(siteVA + 5ULL);
         if (rel32_64 < INT32_MIN || rel32_64 > INT32_MAX) {
-            __atomic_store_n(&gSiteState[idx], 0U, __ATOMIC_RELEASE);
+            releaseLayoutLock();
             return false;
         }
         memcpy(gSiteOrig[idx], slot, spec.patchLen);
@@ -594,9 +876,11 @@ bool installOrRefreshSite(uint8_t *page, uint64_t relOff, size_t idx) {
 
     gSiteRelOff[idx] = relOff + inPage;
     memmove(slot, gSitePatch[idx], spec.patchLen);
-    __atomic_store_n(&gSiteState[idx], 2U, __ATOMIC_RELEASE);
+    gSiteState[idx] = 2U;
+    needFirstLog = (OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(kSiteCounters[idx])) == 0);
+    releaseLayoutLock();
 
-    if (OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(kSiteCounters[idx])) == 0) {
+    if (needFirstLog) {
         lilu_os_log("BtRpaFix: applied %s @ 0x%llx\n", spec.label, relOff + inPage);
     }
     return true;
@@ -604,24 +888,42 @@ bool installOrRefreshSite(uint8_t *page, uint64_t relOff, size_t idx) {
 
 void patchedCsValidatePage(vnode *vp, ipc_port *pager, uint64_t pageOffset,
                            const void *data, int *validated_p, int *tainted_p, int *nx_p) {
-    vnode *curBefore = __atomic_load_n(&gBluetoothdVnode, __ATOMIC_ACQUIRE);
-    const bool trackHash = (!gDisabled && data && vp && vp == curBefore &&
-                            __atomic_load_n(&gPageGuardActive, __ATOMIC_ACQUIRE));
-    const uint64_t hashBefore = trackHash ? hashPage4K(static_cast<const uint8_t *>(data)) : 0ULL;
+    bool trackHash = false;
+    uint64_t hashBefore = 0ULL;
+    if (!gDisabled && data && vp && __atomic_load_n(&gPageGuardActive, __ATOMIC_ACQUIRE)) {
+        vnode *curBefore = __atomic_load_n(&gBluetoothdVnode, __ATOMIC_ACQUIRE);
+        uint32_t curVid = __atomic_load_n(&gBluetoothdVid, __ATOMIC_ACQUIRE);
+        const auto *pg = static_cast<const uint8_t *>(data);
+        if (vp == curBefore && (!gVnodeVidFn || gVnodeVidFn(vp) == curVid)) {
+            trackHash = true;
+        } else if (curBefore == nullptr &&
+                   readU32LE(pg) == kMhMagic64 && readU32LE(pg + 4) == kCpuTypeX86_64 &&
+                   isBluetoothd(vp)) {
+            trackHash = true;
+        }
+        if (trackHash) {
+            hashBefore = hashPage4K(pg);
+        }
+    }
 
     reinterpret_cast<CsValidatePageFn>(gOrigCsValidate)(vp, pager, pageOffset, data, validated_p, tainted_p, nx_p);
 
     if (gDisabled || !data || !vp) return;
 
     uint8_t *page = const_cast<uint8_t *>(static_cast<const uint8_t *>(data));
-    vnode *cur = __atomic_load_n(&gBluetoothdVnode, __ATOMIC_ACQUIRE);
+    const uint32_t vpVid = gVnodeVidFn ? gVnodeVidFn(vp) : 0U;
+
+    acquireLayoutLock();
+    LayoutSnapshot lay = snapshotLayoutLocked();
+    releaseLayoutLock();
 
     if (readU32LE(page) == kMhMagic64 && readU32LE(page + 4) == kCpuTypeX86_64) {
         if (!isBluetoothd(vp)) {
-            if (vp == cur) {
+            if (vp == lay.vp) {
                 acquireLayoutLock();
-                if (gBluetoothdVnode == vp) {
+                if (gBluetoothdVnode == vp && (!gVnodeVidFn || gBluetoothdVid == lay.vid)) {
                     __atomic_store_n(&gBluetoothdVnode, static_cast<vnode *>(nullptr), __ATOMIC_RELEASE);
+                    __atomic_store_n(&gBluetoothdVid, 0U, __ATOMIC_RELEASE);
                     resetDiscoveryStateLocked();
                 }
                 releaseLayoutLock();
@@ -629,76 +931,113 @@ void patchedCsValidatePage(vnode *vp, ipc_port *pager, uint64_t pageOffset,
             return;
         }
 
+        LayoutLogInfo logInfo;
         acquireLayoutLock();
-        if (gBluetoothdVnode != vp) {
+        if (gBluetoothdVnode != vp || (gVnodeVidFn && gBluetoothdVid != vpVid)) {
             resetDiscoveryStateLocked();
+            __atomic_store_n(&gBluetoothdVid, vpVid, __ATOMIC_RELEASE);
             __atomic_store_n(&gBluetoothdVnode, vp, __ATOMIC_RELEASE);
         }
-        if (!__atomic_load_n(&gLayoutReady, __ATOMIC_ACQUIRE)) {
-            parseMachOHeaderAndRelocate(page, pageOffset);
+        if (!gLayoutReady) {
+            parseMachOHeaderAndRelocateLocked(page, pageOffset, logInfo);
         }
         releaseLayoutLock();
+        if (logInfo.ok) {
+            lilu_os_log("BtRpaFix: layout hdr=0x%llx cave=0x%llx (%s) data=0x%llx\n",
+                        logInfo.hdr, logInfo.cave, logInfo.inHeader ? "hdr" : "tail", logInfo.table);
+        }
         if (trackHash && hashPage4K(page) != hashBefore) {
             pageGuardRecord(vp, pageOffset);
         }
         return;
     }
 
-    if (vp != cur) return;
+    if (vp != lay.vp) return;
 
-    if (!__atomic_load_n(&gLayoutReady, __ATOMIC_ACQUIRE)) {
-        if (trackHash && hashPage4K(page) != hashBefore) {
-            pageGuardRecord(vp, pageOffset);
-        }
-        return;
-    }
-
-    if (pageOffset == gHeaderPageOff && !isBluetoothd(vp)) {
+    if (gVnodeVidFn && vpVid != lay.vid) {
         acquireLayoutLock();
-        if (gBluetoothdVnode == vp) {
+        if (gBluetoothdVnode == vp && gBluetoothdVid == lay.vid) {
             __atomic_store_n(&gBluetoothdVnode, static_cast<vnode *>(nullptr), __ATOMIC_RELEASE);
+            __atomic_store_n(&gBluetoothdVid, 0U, __ATOMIC_RELEASE);
+            resetDiscoveryStateLocked();
+        }
+        releaseLayoutLock();
+        btrpa_dbg_log("BtRpaFix: ignored recycled vnode %p (vid %u != %u)\n", vp, vpVid, lay.vid);
+        return;
+    }
+
+    if (!lay.ready) {
+        if (trackHash && hashPage4K(page) != hashBefore) {
+            pageGuardRecord(vp, pageOffset);
+        }
+        return;
+    }
+
+    if (pageOffset == lay.headerPageOff && !isBluetoothd(vp)) {
+        acquireLayoutLock();
+        if (gBluetoothdVnode == vp && (!gVnodeVidFn || gBluetoothdVid == lay.vid)) {
+            __atomic_store_n(&gBluetoothdVnode, static_cast<vnode *>(nullptr), __ATOMIC_RELEASE);
+            __atomic_store_n(&gBluetoothdVid, 0U, __ATOMIC_RELEASE);
             resetDiscoveryStateLocked();
         }
         releaseLayoutLock();
         return;
     }
 
-    if (pageOffset < gHeaderPageOff) {
+    if (pageOffset < lay.headerPageOff) {
         if (trackHash && hashPage4K(page) != hashBefore) {
             pageGuardRecord(vp, pageOffset);
         }
         return;
     }
-    uint64_t relOff = pageOffset - gHeaderPageOff;
+    uint64_t relOff = pageOffset - lay.headerPageOff;
     bool selfPatched = false;
 
-    if (relOff == gCavePageRelOff) {
-        if (memcmp(page + gCaveInPage, gCaveBlob, sizeof(gCaveBlob)) == 0) {
-            selfPatched = true;
-        } else {
-            bool allZero = true;
-            for (size_t i = 0; i < sizeof(gCaveBlob); i++) {
-                if (page[gCaveInPage + i] != 0) {
-                    allZero = false;
-                    break;
-                }
-            }
-            if (allZero) {
-                memmove(page + gCaveInPage, gCaveBlob, sizeof(gCaveBlob));
+    if (relOff == lay.cavePageRelOff) {
+        bool logCaveOk = false;
+        bool logCaveReject = false;
+        acquireLayoutLock();
+        if (gLayoutReady && gLayoutGen == lay.gen) {
+            if (memcmp(page + lay.caveInPage, gCaveBlob, sizeof(gCaveBlob)) == 0) {
+                gCaveState = 1U;
                 selfPatched = true;
-                if (OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&gHitsCave)) == 0) {
-                    lilu_os_log("BtRpaFix: installed cave blob (%u bytes @ 0x%llx, %s)\n",
-                                static_cast<unsigned>(sizeof(gCaveBlob)), gCaveVA,
-                                gCaveInHeader ? "hdr" : "tail");
+            } else {
+                bool allZero = true;
+                for (size_t i = 0; i < sizeof(gCaveBlob); i++) {
+                    if (page[lay.caveInPage + i] != 0) {
+                        allZero = false;
+                        break;
+                    }
+                }
+                if (allZero) {
+                    memmove(page + lay.caveInPage, gCaveBlob, sizeof(gCaveBlob));
+                    gCaveState = 1U;
+                    selfPatched = true;
+                    logCaveOk = (OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&gHitsCave)) == 0);
+                } else {
+                    gCaveState = 2U;
+                    gDeferredCount = 0;
+                    if (!gCaveRejectedLogged) {
+                        gCaveRejectedLogged = true;
+                        logCaveReject = true;
+                    }
                 }
             }
         }
+        releaseLayoutLock();
+        if (logCaveOk) {
+            lilu_os_log("BtRpaFix: installed cave blob (%u bytes @ 0x%llx, %s)\n",
+                        static_cast<unsigned>(sizeof(gCaveBlob)), lay.caveVA,
+                        lay.inHeader ? "hdr" : "tail");
+        } else if (logCaveReject) {
+            lilu_os_log("BtRpaFix: cave @ 0x%llx is non-zero, skipping hook1..4\n", lay.caveVA);
+        }
     }
 
-    uint64_t codeStartPage = gTextCodeStart & ~0xfffULL;
-    if (relOff >= codeStartPage && relOff < gTextCodeEnd) {
+    uint64_t codeStartPage = lay.textCodeStart & ~0xfffULL;
+    if (relOff >= codeStartPage && relOff < lay.textCodeEnd) {
         for (size_t i = 0; i < 5; i++) {
-            if (installOrRefreshSite(page, relOff, i)) {
+            if (installOrRefreshSite(page, relOff, i, lay)) {
                 selfPatched = true;
             }
         }
@@ -715,10 +1054,11 @@ void onPatcherLoadCb(void *, KernelPatcher &patcher) {
         reinterpret_cast<mach_vm_address_t>(patchedCsValidatePage),
         &gOrigCsValidate);
     if (!patcher.routeMultipleLong(0, &req, 1, 0, 0, true, false)) {
+        patcher.clearError();
         lilu_os_log("BtRpaFix: failed to route _cs_validate_page\n");
-    } else {
-        __atomic_store_n(&gRoutedOk, 1U, __ATOMIC_RELEASE);
+        return;
     }
+    __atomic_store_n(&gRoutedOk, 1U, __ATOMIC_RELEASE);
 
     if (gPageGuardDisabled) {
         lilu_os_log("BtRpaFix: APFS PageGuard disabled by -btrpafixnoguard\n");
@@ -730,15 +1070,18 @@ void onPatcherLoadCb(void *, KernelPatcher &patcher) {
     gVnodeVidFn = reinterpret_cast<VnodeVidFn>(patcher.solveSymbol(0, "_vnode_vid"));
     if (!gVnodeVidFn) patcher.clearError();
     gCurrentThreadFn = reinterpret_cast<CurrentThreadFn>(patcher.solveSymbol(0, "_current_thread"));
-    if (!gCurrentThreadFn) patcher.clearError();
+    if (!gCurrentThreadFn) {
+        patcher.clearError();
+        lilu_os_log("BtRpaFix: _current_thread unavailable, PageGuard concurrency limited to 1\n");
+    }
 
     if (!gUbcMsyncFn || !gVnodeVidFn) {
         lilu_os_log("BtRpaFix: APFS PageGuard unavailable (missing kernel symbols)\n");
         return;
     }
 
-    gPgLock = IOSimpleLockAlloc();
-    if (!gPgLock) {
+    IOSimpleLock *pgLock = IOSimpleLockAlloc();
+    if (!pgLock) {
         lilu_os_log("BtRpaFix: APFS PageGuard lock alloc failed\n");
         return;
     }
@@ -749,12 +1092,12 @@ void onPatcherLoadCb(void *, KernelPatcher &patcher) {
         &gOrigVnodePagein);
     if (!patcher.routeMultipleLong(0, &pgReq, 1, 0, 0, true, false)) {
         patcher.clearError();
-        IOSimpleLockFree(gPgLock);
-        gPgLock = nullptr;
+        IOSimpleLockFree(pgLock);
         lilu_os_log("BtRpaFix: APFS PageGuard failed to route _vnode_pagein\n");
         return;
     }
 
+    __atomic_store_n(&gPgLock, pgLock, __ATOMIC_RELEASE);
     __atomic_store_n(&gPageGuardActive, true, __ATOMIC_RELEASE);
     lilu_os_log("BtRpaFix: APFS PageGuard active\n");
 }
@@ -782,6 +1125,13 @@ extern "C" kern_return_t BtRpaFix_kern_start(kmod_info_t *, void *) {
         gPageGuardDisabled = true;
     }
 
+    IOSimpleLock *layLock = IOSimpleLockAlloc();
+    if (!layLock) {
+        lilu_os_log("BtRpaFix: layout lock alloc failed\n");
+        return KERN_SUCCESS;
+    }
+    __atomic_store_n(&gLayoutLock, layLock, __ATOMIC_RELEASE);
+
     sysctl_register_oid(&sysctl__debug_btrpafix);
 
     if (lilu.requestAccess() != LiluAPI::Error::NoError) {
@@ -792,7 +1142,7 @@ extern "C" kern_return_t BtRpaFix_kern_start(kmod_info_t *, void *) {
     const char *disableArgs[] = { "-btrpafixoff" };
     const char *debugArgs[]   = { "-btrpafixdbg" };
     const char *betaArgs[]    = { "-btrpafixbeta" };
-    if (lilu.shouldLoad("BtRpaFix", 2, 1 /*AllowNormal*/,
+    if (lilu.shouldLoad("BtRpaFix", kModuleVersionNum, 1 /*AllowNormal*/,
                         disableArgs, 1, debugArgs, 1, betaArgs, 1,
                         KernelVersion::BigSur, KernelVersion::Tahoe,
                         gDebugEnabled) == LiluAPI::Error::NoError) {

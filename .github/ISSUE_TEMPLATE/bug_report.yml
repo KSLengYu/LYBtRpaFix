@@ -23,7 +23,7 @@ body:
     attributes:
       label: BtRpaFix & Lilu Versions / 插件与 Lilu 版本及加载顺序
       description: 请确认 `Lilu.kext` 在 `BtRpaFix.kext` 之前加载 / Confirm `Lilu.kext` loads before `BtRpaFix.kext`
-      placeholder: "BtRpaFix 0.2.0, Lilu 1.7.0 (Lilu -> BtRpaFix)"
+      placeholder: "BtRpaFix 0.3.0, Lilu 1.7.0 (Lilu -> BtRpaFix)"
     validations:
       required: true
 

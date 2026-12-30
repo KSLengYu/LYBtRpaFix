@@ -79,6 +79,9 @@ for i in range(tnreloc):
     r_pcrel = (r_val >> 24) & 1
     r_len = (r_val >> 25) & 3
     r_extern = (r_val >> 27) & 1
+    r_type = (r_val >> 28) & 0xF
+    # X86_64_RELOC_SIGNED=1, BRANCH=2, SIGNED_1=6, SIGNED_2=7, SIGNED_4=8
+    assert r_type in (1, 2, 6, 7, 8), f"Unsupported reloc type {r_type} at 0x{r_addr:x}"
     assert r_pcrel == 1 and r_len == 2, f"Unexpected reloc at 0x{r_addr:x}: pcrel={r_pcrel} len={r_len}"
     assert r_extern == 1, f"Non-extern reloc at 0x{r_addr:x} (sym={r_sym})"
     name, n_type, n_value = syms[r_sym]

@@ -6,33 +6,44 @@
 // You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
 
 // BtRpaFix x86_64 position-independent trampolines relocated at runtime into
-// bluetoothd's __TEXT tail zero cave. Data lives in bluetoothd's __DATA tail zero cave:
+// bluetoothd's __TEXT header zero gap (tail fallback). Data lives in
+// bluetoothd's __DATA tail zero cave:
 //   _btrpa_table  (16 slots * 24 bytes = 384 bytes)
 //   _btrpa_cursor (4 bytes)
 //
-// Slot layout (24 bytes):
-//   +0x00: uint8_t id[7]          (identity address: type + 6 bytes)
-//   +0x07: uint8_t last_rpa[7]    (latest scanned RPA: type + 6 bytes)
-//   +0x0e: uint8_t active_rpa[7]  (RPA actually programmed into controller FAL via 0x2011)
-//   +0x15: uint8_t flags          (bit 0: has_last_rpa, bit 1: has_active_rpa)
-//   +0x16: uint8_t pad[2]
+// Slot layout (24 bytes, 8-byte aligned atomic fields):
+//   +0x00: uint64_t id          (bytes 0..6: identity addr, byte 7: 0)
+//   +0x08: uint64_t last_rpa    (bytes 0..6: latest scanned RPA, bit 63: valid)
+//   +0x10: uint64_t active_rpa  (bytes 0..6: FAL active RPA, bit 63: valid)
+//
+// Single-instruction 8-byte loads/stores avoid torn 7-byte addresses and
+// lost flag RMW updates while keeping the blob within the 288-byte aligned
+// header gap on Tahoe 25G83/25G342. (Adding a global spinlock across all
+// 4 hooks would exceed that 296-byte gap and fall back to cluster 681.)
 
 .text
 .align 4
 
+// Internal helper: pack 7 bytes at (%rdi) into %rdx with byte 7 cleared.
+// Clobbers: %rsi. Reads strictly bytes 0..6.
+pack7:
+    movl 3(%rdi), %esi
+    shlq $24, %rsi
+    movl (%rdi), %edx
+    orq %rsi, %rdx
+    ret
+
 // Internal helper: find slot matching 7-byte address at (%rdi).
 // Clobbers: rcx, rdx, rsi. Returns slot pointer in %rax, or NULL if not found.
 find_slot:
+    call pack7
     leaq _btrpa_table(%rip), %rax
-    movl (%rdi), %edx
-    movl 3(%rdi), %esi
     movl $16, %ecx
 1:
-    testb $3, 21(%rax)
-    jz 2f
-    cmpl %edx, (%rax)
-    jne 2f
-    cmpl %esi, 3(%rax)
+    movq 8(%rax), %rsi
+    orq 16(%rax), %rsi
+    jns 2f
+    cmpq %rdx, (%rax)
     je 3f
 2:
     addq $24, %rax
@@ -66,19 +77,17 @@ _hook1_save_rpa:
     leaq _btrpa_table(%rip), %rcx
     addq %rcx, %rax
 
-    // Copy 7-byte identity addr from -0x48(%rbp) to slot+0, clear flags
-    movl -0x48(%rbp), %edx
-    movl %edx, (%rax)
-    movl -0x45(%rbp), %edx
-    movl %edx, 3(%rax)
-    movb $0, 21(%rax)
+    // Hide slot first (clear active_rpa and last_rpa valid bytes), then store packed id.
+    movb $0, 23(%rax)
+    movb $0, 15(%rax)
+    call pack7
+    movq %rdx, (%rax)
 1:
-    // Copy 7-byte live RPA from (%r12) to slot+7, set bit 0 (has_last_rpa)
-    movl (%r12), %edx
-    movl %edx, 7(%rax)
-    movl 3(%r12), %edx
-    movl %edx, 10(%rax)
-    orb $1, 21(%rax)
+    // Publish packed 7-byte live RPA + valid bit (bit 63) atomically.
+    movq %r12, %rdi
+    call pack7
+    btsq $63, %rdx
+    movq %rdx, 8(%rax)
 
     popq %rdi
     popq %rsi
@@ -105,18 +114,14 @@ _hook2_add_fal:
     call find_slot
     testq %rax, %rax
     jz 1f
-    testb $1, 21(%rax)
-    jz 1f
+    movq 8(%rax), %rdx
+    testq %rdx, %rdx
+    jns 1f
 
-    // Copy last_rpa (slot+7) -> active_rpa (slot+14) and mark bit 1 (has_active_rpa)
-    movl 7(%rax), %edx
-    movl %edx, 14(%rax)
-    movl 10(%rax), %edx
-    movl %edx, 17(%rax)
-    orb $2, 21(%rax)
-
-    movzbl 14(%rax), %edx
-    leaq 15(%rax), %rcx
+    // Copy packed last_rpa -> active_rpa atomically (keeps valid bit 63 set).
+    movq %rdx, 16(%rax)
+    movzbl %dl, %edx
+    leaq 17(%rax), %rcx
     jmp 2f
 1:
     movzbl (%r15), %edx
@@ -138,12 +143,13 @@ _hook3_rem_fal:
     call find_slot
     testq %rax, %rax
     jz 1f
-    testb $2, 21(%rax)
-    jz 1f
+    movq 16(%rax), %rdx
+    testq %rdx, %rdx
+    jns 1f
 
-    andb $0xfd, 21(%rax)
-    movzbl 14(%rax), %edx
-    leaq 15(%rax), %rcx
+    movb $0, 23(%rax)
+    movzbl %dl, %edx
+    leaq 17(%rax), %rcx
     jmp 2f
 1:
     movzbl (%r15), %edx
@@ -154,7 +160,7 @@ _hook3_rem_fal:
     ret
 
 // Hook 4: LE_Clear_Filter_Accept_List (0x2010) site (5 bytes -> call rel32)
-// Clears active_rpa flag (bit 1) across all 16 slots on LE_Clear_Filter_Accept_List (0x2010),
+// Clears active_rpa valid byte (offset 23) across all 16 slots without touching last_rpa,
 // then performs original `movl $0xb0, %edi`. Preserves all registers except %edi.
 .globl _hook4_clr_fal
 _hook4_clr_fal:
@@ -163,7 +169,7 @@ _hook4_clr_fal:
     leaq _btrpa_table(%rip), %rax
     movl $16, %ecx
 1:
-    andb $0xfd, 21(%rax)
+    movb $0, 23(%rax)
     addq $24, %rax
     decl %ecx
     jnz 1b

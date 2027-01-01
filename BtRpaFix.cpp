@@ -35,7 +35,7 @@ constexpr int kErrBadMsg = 94;
 constexpr size_t kMaxInFlightThreads = 32;
 constexpr size_t kMaxDeferredPages = 8;
 constexpr uint64_t kMaxPageinRetryBytes = 1024ULL * 1024ULL;
-constexpr size_t kModuleVersionNum = 30; // Lilu parseModuleVersion("0.3.0")
+constexpr size_t kModuleVersionNum = 31; // Lilu parseModuleVersion("0.3.1")
 
 const char kTargetPath[] = "/usr/sbin/bluetoothd";
 
@@ -236,7 +236,7 @@ int sysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_r
     }
     const char *loc = !lay ? "none" : (inHdr ? "hdr" : "tail");
     snprintf(buf, sizeof(buf),
-             "v=0.3.0 rt=%u lay=%u h1=%u h2=%u h3=%u h4=%u cave=%u phy=%u loc=%s pg=%u trk=%u ev=%u rt94=%u err=%u",
+             "v=0.3.1 rt=%u lay=%u h1=%u h2=%u h3=%u h4=%u cave=%u phy=%u loc=%s pg=%u trk=%u ev=%u rt94=%u err=%u",
              rt, lay, gHitsH1, gHitsH2, gHitsH3, gHitsH4, gHitsCave, gHitsPhyWait, loc, pg, trk,
              __atomic_load_n(&gPgEvicts, __ATOMIC_RELAXED),
              __atomic_load_n(&gPgRetries94, __ATOMIC_RELAXED),
@@ -697,6 +697,7 @@ bool parseMachOHeaderAndRelocateLocked(const uint8_t *page, uint64_t pageOffset,
 
     const uint64_t caveAligned = (sizeof(kCaveTemplate) + 15ULL) & ~15ULL;
     const uint64_t hdrEnd = 32ULL + static_cast<uint64_t>(sizeofcmds);
+    const uint64_t hdrEndPage = (hdrEnd + kPageSize - 1ULL) & ~(kPageSize - 1ULL);
     bool inHeader = false;
     uint64_t caveVA = 0;
     uint64_t caveRelOff = 0;
@@ -708,7 +709,7 @@ bool parseMachOHeaderAndRelocateLocked(const uint8_t *page, uint64_t pageOffset,
         uint64_t cand = (minTextSecOff - caveAligned) & ~15ULL;
         uint64_t candPage = cand & ~0xfffULL;
         uint32_t candInPage = static_cast<uint32_t>(cand & 0xfffULL);
-        if (cand >= hdrEnd && candPage > 0 && candInPage + sizeof(kCaveTemplate) <= kPageSize) {
+        if (cand >= hdrEnd && candPage >= hdrEndPage && candInPage + sizeof(kCaveTemplate) <= kPageSize) {
             caveRelOff = cand;
             cavePageRelOff = candPage;
             caveInPage = candInPage;
@@ -804,7 +805,9 @@ bool installOrRefreshSite(uint8_t *page, uint64_t relOff, size_t idx, const Layo
             releaseLayoutLock();
             return false;
         }
-        if (gCaveState == 0U && pgActive) {
+        const bool caveOnTextEntryPage = lay.inHeader &&
+            (lay.cavePageRelOff == (lay.textCodeStart & ~0xfffULL));
+        if (gCaveState == 0U && pgActive && caveOnTextEntryPage) {
             recordDeferredSitePageLocked(lay.gen, lay.headerPageOff + relOff);
             releaseLayoutLock();
             btrpa_dbg_log("BtRpaFix: deferred %s @ 0x%llx until cave validated\n",

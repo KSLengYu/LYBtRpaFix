@@ -4,7 +4,7 @@
 
 Renamed from `BtRpaFix-kext`; the kext is still `BtRpaFix.kext`.
 
-Lilu kernel plugin (`0.3.0`) that fixes Apple Watch BLE Resolvable Private Address (RPA) Filter Accept List mismatches and Broadcom-specific `LE_READY_WAIT_FOR_PHY` stalls in `/usr/sbin/bluetoothd` on non-Apple Bluetooth controllers (such as MediaTek MT7925) on macOS.
+Lilu kernel plugin (`0.3.1`) that fixes Apple Watch BLE Resolvable Private Address (RPA) Filter Accept List mismatches and Broadcom-specific `LE_READY_WAIT_FOR_PHY` stalls in `/usr/sbin/bluetoothd` on non-Apple Bluetooth controllers (such as MediaTek MT7925) on macOS.
 
 Hooks `_cs_validate_page` via Lilu at page-validation time, scans `/usr/sbin/bluetoothd` with masked byte signatures, and patches mapped pages in memory without touching the sealed system volume (SIP stays enabled).
 
@@ -18,7 +18,7 @@ Apple Watch rotates its BLE Resolvable Private Address (RPA) continuously. Becau
 | `h2` (`hook2_add_fal`) | `LE_Add_Device_To_Filter_Accept_List (0x2011)` | Substitutes the peer's latest live RPA (`active_rpa`) before writing to the Filter Accept List |
 | `h3` (`hook3_rem_fal`) | `LE_Remove_Device_From_Filter_Accept_List (0x2012)` | Removes entries using the exact `active_rpa` written to the controller |
 | `h4` (`hook4_clr_fal`) | `LE_Clear_Filter_Accept_List (0x2010)` | Clears active RPA flags across all 16 slots when the Filter Accept List is cleared |
-| `cave` | `__TEXT` header zero gap (tail fallback) | Parses `bluetoothd` Mach-O `__TEXT` / `__DATA` gaps and relocates PIC x86_64 trampolines at runtime, preferring the `__TEXT` header gap (`slice 0x26d0`, VA `0x1000026d0`, file offset `0x66d0` with the `+0x4000` fat slice offset) to stay off the `__TEXT`/`__DATA_CONST` 16 KB boundary (`cluster 681` on Tahoe `25G83`/`25G342`) |
+| `cave` | `__TEXT` header zero gap (tail fallback) | Parses `bluetoothd` Mach-O `__TEXT` / `__DATA` gaps and relocates PIC x86_64 trampolines at runtime; uses a header zero gap only when strictly past `round_page(32 + sizeofcmds)`, otherwise falls back to the `__TEXT` tail (`0x100aa2ee0`, file `0xaa6ee0`, `cl 681` on Tahoe `25G83`/`25G342`) protected by `PageGuard` so Mach-O load-command pages stay unmodified across `bluetoothd` respawns |
 | `phy` (`phy_wait_bypass`) | `LE_READY_WAIT_FOR_PHY` branch | Bypasses the Broadcom-specific PHY wait (`0x74` -> `0xeb`) so `sharingd` receives BLE readiness immediately |
 
 Since **0.2.0**, patching uses dynamic Mach-O parsing, masked x86_64 signature scanning, and runtime RIP-relative relocation (verified on macOS Tahoe `26.6.2 (25G83)` and `26.7.3 (25G342)`). Unmatched sites are skipped without writing.
@@ -59,10 +59,12 @@ After rebooting, run:
 sysctl debug.btrpafix
 ```
 
+**0.3.1** keeps header-gap placement strictly past `round_page(32 + sizeofcmds)`: in `0.3.0`, `slice 0x26d0` fell on `page# 2` (`0x2000..0x2fff`), which shares a 4 KB page with `LC_CODE_SIGNATURE` ending at `0x26c8`. After S3 wake caused `bluetoothd` to re-exec, `load_machfile()` rejected `page# 2` with `OS_REASON_EXEC (namespace: 9, code: 0x1)`. Falling back to `loc=tail` (`0x100aa2ee0`, `cl 681`) avoids load-command pages while `PageGuard` handles the `__TEXT`/`__DATA_CONST` 16 KB boundary.
+
 Expected output (`rt=1 lay=1`, `>=1` for `h1`-`phy`, `pg=1`, and `err=0`; `phy` changes from `0` to `>=1` once the first Watch BLE session faults that code page in):
 
 ```text
-debug.btrpafix: v=0.3.0 rt=1 lay=1 h1=1 h2=1 h3=1 h4=1 cave=1 phy=1 loc=hdr pg=1 trk=13 ev=0 rt94=0 err=0
+debug.btrpafix: v=0.3.1 rt=1 lay=1 h1=1 h2=1 h3=1 h4=1 cave=1 phy=1 loc=tail pg=1 trk=13 ev=0 rt94=0 err=0
 ```
 
 Extra `0.3.0` fields: `loc` (`hdr` / `tail` / `none` cave placement), `pg` (`PageGuard` active), `trk` (tracked modified `bluetoothd` pages), `ev` (proactive neighbor invalidations), `rt94` (fallback `EBADMSG` retries), `err` (`ubc_msync` errors).

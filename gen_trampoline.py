@@ -18,6 +18,8 @@ HOOK_NAMES = [
     "_hook2_add_fal",
     "_hook3_rem_fal",
     "_hook4_clr_fal",
+    "_hook5_check_devif",
+    "_hook6_safe_reenum",
 ]
 
 HERE = os.path.dirname(os.path.abspath(__file__))

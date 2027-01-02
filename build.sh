@@ -25,7 +25,7 @@ CXXFLAGS=("${FLAGS[@]}" -fapple-kext -std=gnu++17 -nostdinc++ -fno-exceptions -f
 rm -rf out/BtRpaFix.kext out/obj
 mkdir -p out/obj out/BtRpaFix.kext/Contents/MacOS
 
-clang "${FLAGS[@]}" -std=gnu11 -DKEXT_ID="org.local.BtRpaFix" -DKEXT_VERSION="\"0.3.1\"" -c kmod_info.c -o out/obj/kmod_info.o
+clang "${FLAGS[@]}" -std=gnu11 -DKEXT_ID="org.local.BtRpaFix" -DKEXT_VERSION="\"0.3.2\"" -c kmod_info.c -o out/obj/kmod_info.o
 clang++ "${CXXFLAGS[@]}" -c BtRpaFix.cpp -o out/obj/BtRpaFix.o
 clang++ -arch x86_64 -mmacosx-version-min=10.15 -nostdlib -Xlinker -kext -Xlinker -export_dynamic \
     out/obj/BtRpaFix.o out/obj/kmod_info.o \

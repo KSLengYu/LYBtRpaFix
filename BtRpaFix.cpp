@@ -35,7 +35,8 @@ constexpr int kErrBadMsg = 94;
 constexpr size_t kMaxInFlightThreads = 32;
 constexpr size_t kMaxDeferredPages = 8;
 constexpr uint64_t kMaxPageinRetryBytes = 1024ULL * 1024ULL;
-constexpr size_t kModuleVersionNum = 31; // Lilu parseModuleVersion("0.3.1")
+constexpr size_t kModuleVersionNum = 32; // Lilu parseModuleVersion("0.3.2")
+constexpr size_t kSiteCount = 9;
 
 const char kTargetPath[] = "/usr/sbin/bluetoothd";
 
@@ -94,6 +95,71 @@ const uint8_t kMaskPhyWait[23] = {
     1,0,
     1,1,1,1,1,1,1,1,1
 };
+const uint8_t kInlinePhyPatch[1] = { 0xeb };
+
+const uint8_t kSigUsbForceExt[33] = {
+    0x4c, 0x8b, 0x75, 0xb0, 0x44, 0x89, 0xf0, 0x34, 0x01,
+    0x88, 0x05, 0,0,0,0,
+    0x48, 0x8d, 0x1d, 0,0,0,0,
+    0x48, 0x8d, 0x05, 0,0,0,0,
+    0x41, 0xf6, 0xc6, 0x01
+};
+const uint8_t kMaskUsbForceExt[33] = {
+    1,1,1,1, 1,1,1, 1,1,
+    1,1,0,0,0,0,
+    1,1,1,0,0,0,0,
+    1,1,1,0,0,0,0,
+    1,1,1,1
+};
+const uint8_t kInlineUsbForceExt[9] = {
+    0x41, 0xbe, 0x01, 0x00, 0x00, 0x00, 0x31, 0xc0, 0x90
+};
+
+const uint8_t kSigUsbForceExtEarly[42] = {
+    0x44, 0x89, 0xf7, 0x48, 0x89, 0xc6, 0x48, 0x89, 0xda,
+    0xe8, 0,0,0,0,
+    0x45, 0x31, 0xf6, 0x85, 0xc0,
+    0x0f, 0x85, 0,0,0,0,
+    0x83, 0x7d, 0xc0, 0x00,
+    0x0f, 0x84, 0,0,0,0,
+    0x4c, 0x89, 0xbd, 0x70, 0xff, 0xff, 0xff
+};
+const uint8_t kMaskUsbForceExtEarly[42] = {
+    1,1,1, 1,1,1, 1,1,1,
+    1,0,0,0,0,
+    1,1,1, 1,1,
+    1,1,0,0,0,0,
+    1,1,1,1,
+    1,1,0,0,0,0,
+    1,1,1,1,1,1,1
+};
+const uint8_t kInlineUsbForceExtEarly[16] = {
+    0x74, 0x0e,
+    0xc7, 0x45, 0xc0, 0x00, 0x00, 0x00, 0x00,
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+};
+
+const uint8_t kSigCheckDevIf[23] = {
+    0x48, 0x85, 0xdb, 0x0f, 0x84, 0,0,0,0,
+    0x48, 0x8b, 0x43, 0x20,
+    0x48, 0x83, 0x38, 0x00,
+    0x0f, 0x84, 0,0,0,0
+};
+const uint8_t kMaskCheckDevIf[23] = {
+    1,1,1, 1,1,0,0,0,0,
+    1,1,1,1,
+    1,1,1,1,
+    1,1,0,0,0,0
+};
+
+const uint8_t kSigSafeReenum[17] = {
+    0x48, 0x8b, 0x7b, 0x20, 0x48, 0x8b, 0x07, 0x31, 0xf6,
+    0xff, 0x90, 0x28, 0x01, 0x00, 0x00, 0x89, 0xc3
+};
+const uint8_t kMaskSafeReenum[17] = {
+    1,1,1,1, 1,1,1, 1,1,
+    1,1,1,1,1,1, 1,1
+};
 
 struct SiteSpec {
     const char *label;
@@ -103,15 +169,20 @@ struct SiteSpec {
     uint32_t patchDelta;
     uint32_t patchLen;
     uint32_t caveEntryOff;
-    bool isPhyBytePatch;
+    const uint8_t *inlinePatch;
+    bool isWakeFix;
 };
 
-static const SiteSpec kSites[5] = {
-    { "hook1_save_rpa",  kSigHook1,    kMaskHook1,   sizeof(kSigHook1),   10, 15, kOff_hook1_save_rpa, false },
-    { "hook2_add_fal",   kSigHook2,    kMaskHook2,   sizeof(kSigHook2),    0,  8, kOff_hook2_add_fal,  false },
-    { "hook3_rem_fal",   kSigHook3,    kMaskHook3,   sizeof(kSigHook3),    0,  8, kOff_hook3_rem_fal,  false },
-    { "hook4_clr_fal",   kSigHook4,    kMaskHook4,   sizeof(kSigHook4),   10,  5, kOff_hook4_clr_fal,  false },
-    { "phy_wait_bypass", kSigPhyWait,  kMaskPhyWait, sizeof(kSigPhyWait), 12,  1, 0,                   true  },
+static const SiteSpec kSites[kSiteCount] = {
+    { "hook1_save_rpa",   kSigHook1,       kMaskHook1,       sizeof(kSigHook1),       10, 15, kOff_hook1_save_rpa,    nullptr,            false },
+    { "hook2_add_fal",    kSigHook2,       kMaskHook2,       sizeof(kSigHook2),        0,  8, kOff_hook2_add_fal,     nullptr,            false },
+    { "hook3_rem_fal",    kSigHook3,       kMaskHook3,       sizeof(kSigHook3),        0,  8, kOff_hook3_rem_fal,     nullptr,            false },
+    { "hook4_clr_fal",    kSigHook4,       kMaskHook4,       sizeof(kSigHook4),       10,  5, kOff_hook4_clr_fal,     nullptr,            false },
+    { "phy_wait_bypass",  kSigPhyWait,     kMaskPhyWait,     sizeof(kSigPhyWait),     12,  1, 0,                      kInlinePhyPatch,    false },
+    { "usb_force_ext",    kSigUsbForceExt, kMaskUsbForceExt, sizeof(kSigUsbForceExt),  0,  9, 0,                      kInlineUsbForceExt, true  },
+    { "usb_force_ext_early", kSigUsbForceExtEarly, kMaskUsbForceExtEarly, sizeof(kSigUsbForceExtEarly), 19, 16, 0, kInlineUsbForceExtEarly, true },
+    { "hook5_check_devif",kSigCheckDevIf,  kMaskCheckDevIf,  sizeof(kSigCheckDevIf),   9,  8, kOff_hook5_check_devif, nullptr,            true  },
+    { "hook6_safe_reenum",kSigSafeReenum,  kMaskSafeReenum,  sizeof(kSigSafeReenum),   0, 15, kOff_hook6_safe_reenum, nullptr,            true  },
 };
 
 using CsValidatePageFn = void (*)(vnode *, ipc_port *, uint64_t, const void *, int *, int *, int *);
@@ -135,16 +206,22 @@ volatile uint32_t gHitsH3 = 0;
 volatile uint32_t gHitsH4 = 0;
 volatile uint32_t gHitsCave = 0;
 volatile uint32_t gHitsPhyWait = 0;
+volatile uint32_t gHitsUsbExt = 0;
+volatile uint32_t gHitsUsbExtEarly = 0;
+volatile uint32_t gHitsDevIf = 0;
+volatile uint32_t gHitsReenum = 0;
 volatile uint32_t gPgEvicts = 0;
 volatile uint32_t gPgRetries94 = 0;
 volatile uint32_t gPgErrors = 0;
 
-volatile uint32_t *const kSiteCounters[5] = {
-    &gHitsH1, &gHitsH2, &gHitsH3, &gHitsH4, &gHitsPhyWait
+volatile uint32_t *const kSiteCounters[kSiteCount] = {
+    &gHitsH1, &gHitsH2, &gHitsH3, &gHitsH4, &gHitsPhyWait,
+    &gHitsUsbExt, &gHitsUsbExtEarly, &gHitsDevIf, &gHitsReenum
 };
 
 bool gDisabled = false;
 bool gPageGuardDisabled = false;
+bool gWakeFixDisabled = false;
 bool gPageGuardActive = false;
 bool gDebugEnabled = false;
 bool gStartedOk = false;
@@ -176,10 +253,13 @@ uint64_t gDeferredPages[kMaxDeferredPages] = {};
 uint32_t gDeferredCount = 0;
 uint32_t gDeferredGen = 0;
 
-uint32_t gSiteState[5] = {};
-uint64_t gSiteRelOff[5] = { UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX };
-uint8_t gSiteOrig[5][kMaxPatchLen] = {};
-uint8_t gSitePatch[5][kMaxPatchLen] = {};
+uint32_t gSiteState[kSiteCount] = {};
+uint64_t gSiteRelOff[kSiteCount] = {
+    UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
+    UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX
+};
+uint8_t gSiteOrig[kSiteCount][kMaxPatchLen] = {};
+uint8_t gSitePatch[kSiteCount][kMaxPatchLen] = {};
 
 #define btrpa_dbg_log(fmt, ...) do { \
     if (__atomic_load_n(&gDebugEnabled, __ATOMIC_ACQUIRE)) { \
@@ -213,7 +293,7 @@ struct LayoutLogInfo {
 int sysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
     (void)arg1;
     (void)arg2;
-    char buf[192];
+    char buf[256];
     uint32_t rt = __atomic_load_n(&gRoutedOk, __ATOMIC_ACQUIRE);
     uint32_t lay = 0;
     bool inHdr = false;
@@ -236,8 +316,9 @@ int sysctlHandler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_r
     }
     const char *loc = !lay ? "none" : (inHdr ? "hdr" : "tail");
     snprintf(buf, sizeof(buf),
-             "v=0.3.1 rt=%u lay=%u h1=%u h2=%u h3=%u h4=%u cave=%u phy=%u loc=%s pg=%u trk=%u ev=%u rt94=%u err=%u",
-             rt, lay, gHitsH1, gHitsH2, gHitsH3, gHitsH4, gHitsCave, gHitsPhyWait, loc, pg, trk,
+             "v=0.3.2 rt=%u lay=%u h1=%u h2=%u h3=%u h4=%u cave=%u phy=%u uext=%u uexte=%u dchk=%u ree=%u loc=%s pg=%u trk=%u ev=%u rt94=%u err=%u",
+             rt, lay, gHitsH1, gHitsH2, gHitsH3, gHitsH4, gHitsCave, gHitsPhyWait,
+             gHitsUsbExt, gHitsUsbExtEarly, gHitsDevIf, gHitsReenum, loc, pg, trk,
              __atomic_load_n(&gPgEvicts, __ATOMIC_RELAXED),
              __atomic_load_n(&gPgRetries94, __ATOMIC_RELAXED),
              __atomic_load_n(&gPgErrors, __ATOMIC_RELAXED));
@@ -617,7 +698,7 @@ void resetDiscoveryStateLocked() {
     gCaveVA = 0;
     gCavePageRelOff = 0;
     gCaveInPage = 0;
-    for (size_t i = 0; i < 5; i++) {
+    for (size_t i = 0; i < kSiteCount; i++) {
         gSiteState[i] = 0U;
         gSiteRelOff[i] = UINT64_MAX;
     }
@@ -789,6 +870,9 @@ int findMaskedPattern(const uint8_t *page, const uint8_t *sig, const uint8_t *ma
 
 bool installOrRefreshSite(uint8_t *page, uint64_t relOff, size_t idx, const LayoutSnapshot &lay) {
     const SiteSpec &spec = kSites[idx];
+    if (spec.isWakeFix && gWakeFixDisabled) {
+        return false;
+    }
     const bool pgActive = __atomic_load_n(&gPageGuardActive, __ATOMIC_ACQUIRE);
 
     bool needFirstLog = false;
@@ -800,7 +884,7 @@ bool installOrRefreshSite(uint8_t *page, uint64_t relOff, size_t idx, const Layo
         return false;
     }
 
-    if (!spec.isPhyBytePatch) {
+    if (spec.inlinePatch == nullptr) {
         if (gCaveState == 2U) {
             releaseLayoutLock();
             return false;
@@ -852,13 +936,17 @@ bool installOrRefreshSite(uint8_t *page, uint64_t relOff, size_t idx, const Layo
     }
 
     uint8_t *slot = page + inPage;
-    if (spec.isPhyBytePatch) {
-        if (slot[0] != 0x74) {
+    if (spec.inlinePatch != nullptr) {
+        if (spec.patchLen == 0 || spec.patchLen > kMaxPatchLen) {
             releaseLayoutLock();
             return false;
         }
-        gSiteOrig[idx][0] = 0x74;
-        gSitePatch[idx][0] = 0xeb;
+        if (spec.patchLen == 1 && spec.inlinePatch[0] == 0xeb && slot[0] != 0x74) {
+            releaseLayoutLock();
+            return false;
+        }
+        memcpy(gSiteOrig[idx], slot, spec.patchLen);
+        memcpy(gSitePatch[idx], spec.inlinePatch, spec.patchLen);
     } else {
         if (spec.patchLen < 5 || spec.patchLen > kMaxPatchLen) {
             releaseLayoutLock();
@@ -1039,7 +1127,7 @@ void patchedCsValidatePage(vnode *vp, ipc_port *pager, uint64_t pageOffset,
 
     uint64_t codeStartPage = lay.textCodeStart & ~0xfffULL;
     if (relOff >= codeStartPage && relOff < lay.textCodeEnd) {
-        for (size_t i = 0; i < 5; i++) {
+        for (size_t i = 0; i < kSiteCount; i++) {
             if (installOrRefreshSite(page, relOff, i, lay)) {
                 selfPatched = true;
             }
@@ -1126,6 +1214,10 @@ extern "C" kern_return_t BtRpaFix_kern_start(kmod_info_t *, void *) {
     }
     if (PE_parse_boot_argn("-btrpafixnoguard", arg, sizeof(arg))) {
         gPageGuardDisabled = true;
+    }
+    if (PE_parse_boot_argn("-btrpafixnowakefix", arg, sizeof(arg))) {
+        gWakeFixDisabled = true;
+        lilu_os_log("BtRpaFix: wake fix disabled by -btrpafixnowakefix\n");
     }
 
     IOSimpleLock *layLock = IOSimpleLockAlloc();

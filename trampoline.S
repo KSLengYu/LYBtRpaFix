@@ -177,3 +177,28 @@ _hook4_clr_fal:
     popq %rax
     movl $0xb0, %edi
     ret
+
+// Hook 5: NULL guard for btdev->deviceInterface before cmpq $0, (%rax) (8 bytes -> call rel32 + 3 nops)
+.globl _hook5_check_devif
+_hook5_check_devif:
+    movq 0x20(%rbx), %rax
+    testq %rax, %rax
+    jz 1f
+    cmpq $0, (%rax)
+1:
+    ret
+
+// Hook 6: NULL guard for btdev->deviceInterface before USBDeviceReEnumerate (15 bytes -> call rel32 + 10 nops)
+.globl _hook6_safe_reenum
+_hook6_safe_reenum:
+    movq 0x20(%rbx), %rdi
+    testq %rdi, %rdi
+    jz 1f
+    movq (%rdi), %rax
+    testq %rax, %rax
+    jz 1f
+    xorl %esi, %esi
+    jmp *0x128(%rax)
+1:
+    movl $0xe00002c0, %eax
+    ret
